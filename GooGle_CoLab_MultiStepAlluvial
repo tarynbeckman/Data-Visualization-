@@ -1,0 +1,264 @@
+# Colab-ready starter: multistep alluvial (Plotly)
+# Paste into a Colab cell and run. Then upload one of the CSVs we generated.
+# Requires: pandas, plotly (installed in Colab by default)
+!pip -q install "plotly==6.1.1" "kaleido==0.2.1"
+
+
+import pandas as pd
+import plotly.graph_objects as go
+from google.colab import files
+import math
+import random
+from collections import OrderedDict, defaultdict
+import kaleido
+import plotly.io as pio
+pio.kaleido.scope  # should NOT be None
+
+# --------- Helpers ---------
+def choose_color_palette(n):
+    # A simple categorical palette generator (hex). Uses Plotly's qualitative palette fallback.
+    base = [
+        "#1f77b4","#ff7f0e","#2ca02c","#d62728","#9467bd","#8c564b","#e377c2",
+        "#7f7f7f","#bcbd22","#17becf","#393b79","#637939","#8c6d31","#843c39",
+        "#7b4173","#3182bd","#6baed6","#9ecae1","#c6dbef","#e6550d"
+    ]
+    # If n > len(base), add random hexs
+    colors = base[:n]
+    while len(colors) < n:
+        colors.append('#' + ''.join([random.choice('0123456789ABCDEF') for _ in range(6)]))
+    return colors
+
+def build_alluvial_from_csv(df, color_by_mechanism=True):
+    """
+    df must have columns: Source, Dest, Value, Step from, Step to
+    This version forces each candidate (found in step 0->1 rows) to inherit the color
+    of its mechanism for every link that involves that candidate.
+    """
+    df = df.rename(columns=lambda c: c.strip())
+    required = {"Source", "Dest", "Value", "Step from", "Step to"}
+    if not required.issubset(set(df.columns)):
+        raise ValueError(f"CSV missing required cols. Found: {df.columns.tolist()}")
+
+    df["Step from"] = df["Step from"].astype(int)
+    df["Step to"] = df["Step to"].astype(int)
+    max_step = max(df["Step from"].max(), df["Step to"].max())
+
+    # 1) Build candidate -> mechanism mapping using step 0 -> 1 rows:
+    candidate_to_mech = {}
+    mech_set = set()
+    for _, r in df[df["Step from"] == 0].iterrows():
+        mech = str(r["Source"])
+        dest = str(r["Dest"])
+        mech_set.add(mech)
+        # map candidate -> mechanism
+        candidate_to_mech[dest] = mech
+
+    # Build set of candidates for quick membership testing
+    candidate_set = set(candidate_to_mech.keys())
+
+    # 2) Collect nodes by step
+    nodes_at_step = OrderedDict((s, []) for s in range(0, max_step+1))
+    for _, r in df.iterrows():
+        nodes_at_step[int(r["Step from"])].append(str(r["Source"]))
+        nodes_at_step[int(r["Step to"])].append(str(r["Dest"]))
+
+    # make unique preserving order
+    for s in nodes_at_step:
+        seen = []
+        for lab in nodes_at_step[s]:
+            if lab not in seen:
+                seen.append(lab)
+        nodes_at_step[s] = seen
+
+    # compute node values for sorting
+    value_by_node_step = defaultdict(float)
+    for _, r in df.iterrows():
+        value_by_node_step[(str(r["Source"]), int(r["Step from"]))] += float(r["Value"])
+        value_by_node_step[(str(r["Dest"]), int(r["Step to"]))] += float(r["Value"])
+    for s in nodes_at_step:
+        nodes_at_step[s].sort(key=lambda lab: -value_by_node_step.get((lab, s), 0.0))
+
+    # 3) Create linear node list and mapping to indices + x/y positions
+    labels = []
+    node_x = []
+    node_y = []
+    node_step = []       # NEW: step index for each node
+    node_index = {}
+
+    for s, labs in nodes_at_step.items():
+      n = len(labs)
+      x = s / float(max_step) if max_step > 0 else 0.0
+      for i, lab in enumerate(labs):
+        labels.append(lab)
+        node_x.append(x)
+        y = (i + 0.5) / max(1, n)
+        node_y.append(y)
+        node_step.append(s)                      # NEW
+        node_index[(lab, s)] = len(labels) - 1
+
+
+    # 4) Prepare mechanism color palette and mapping
+    mech_list = sorted(list(mech_set))
+    mech_colors = choose_color_palette(len(mech_list))
+    mech_to_color = {m: mech_colors[i] for i, m in enumerate(mech_list)}
+    default_color = "#BBBBBB"
+
+    # 5) Build links, force color by candidate's mechanism when link involves that candidate
+    link_sources = []
+    link_targets = []
+    link_values = []
+    link_colors = []
+    link_labels = []
+
+    for _, r in df.iterrows():
+        src_lab = str(r["Source"])
+        dst_lab = str(r["Dest"])
+        sf = int(r["Step from"])
+        st = int(r["Step to"])
+        val = float(r["Value"])
+
+        if (src_lab, sf) not in node_index or (dst_lab, st) not in node_index:
+            continue
+        si = node_index[(src_lab, sf)]
+        ti = node_index[(dst_lab, st)]
+
+        # Determine the candidate involved (if any) for this link:
+        # Priority: dest if it's a candidate, else source if it's a candidate.
+        candidate = None
+        if dst_lab in candidate_set:
+            candidate = dst_lab
+        elif src_lab in candidate_set:
+            candidate = src_lab
+        # If still None, attempt heuristic: check if either label exactly equals any candidate name (robust check)
+        if candidate is None:
+            for cand in candidate_set:
+                if cand == dst_lab or cand == src_lab:
+                    candidate = cand
+                    break
+
+        # Assign color: if we found a candidate, use that candidate's mechanism color
+        if candidate is not None and candidate in candidate_to_mech:
+            mech = candidate_to_mech[candidate]
+            mech_color = mech_to_color.get(mech, default_color)
+        else:
+            # fallback: if the source itself is a mechanism, color by it; else default
+            mech_color = mech_to_color.get(src_lab, default_color)
+
+        link_sources.append(si)
+        link_targets.append(ti)
+        link_values.append(val)
+        link_colors.append(mech_color)
+        link_labels.append(f"{src_lab} → {dst_lab}: {val:g}")
+
+    node = dict(label=labels, x=node_x, y=node_y, step=node_step, pad=15, thickness=12)
+    link = dict(source=link_sources, target=link_targets, value=link_values, color=link_colors, label=link_labels)
+
+    return node, link, mech_to_color, candidate_to_mech
+
+
+# --------- UI: upload and render ---------
+print("Upload a CSV (schema: Source, Dest, Value, Step from, Step to).")
+uploaded = files.upload()
+if not uploaded:
+    raise SystemExit("No file uploaded.")
+
+# take the first uploaded file
+csv_name = list(uploaded.keys())[0]
+print("Loaded:", csv_name)
+df = pd.read_csv(csv_name)
+
+# After you read df:
+node, link, mech_to_color, candidate_to_mech = build_alluvial_from_csv(df)
+
+import plotly.graph_objects as go
+from google.colab import files
+
+# ------------------------
+# SETTINGS (edit these)
+# ------------------------
+TITLE = "PAD-Vaccines"
+
+# Slide export geometry
+SLIDE_W = 1920
+SLIDE_H = 1080
+SCALE   = 2               # 2–3 recommended for crisp PNG
+
+BASE_FONT  = 18
+HEADER_FONT = 22
+
+# Node sizing
+NODE_THICKNESS = 26
+NODE_PAD = 24
+
+# Step headers
+step_titles = {
+    0: "Target Pathogen",
+    1: "Candidate",
+    2: "Indication Relevance",
+    3: "Regulatory and Technical Maturity",
+    4: "Priority Candidates",
+}
+
+# Output files
+html_name = "PAD_Vax_priority_alluvial_interactive.html"
+png_name  = "PAD_Vax_priority_alluvial_16x9.png"
+
+transparent = "rgba(0,0,0,0)"
+
+
+# ------------------------
+# 1) Decide first/last step
+# ------------------------
+first_step = min(node["step"])
+last_step  = max(node["step"])
+
+
+# ------------------------
+# 2) Build node labels + colors (ONLY first & last step visible)
+# ------------------------
+node_labels = []
+node_colors = []
+
+for lab, s in zip(node["label"], node["step"]):
+    lab = str(lab)
+
+    if s == first_step or s == last_step:
+        node_labels.append(lab)
+
+        # color: mechanism nodes use mech color; candidate nodes inherit their mech
+        if lab in mech_to_color:
+            node_colors.append(mech_to_color[lab])
+        elif lab in candidate_to_mech:
+            mech = candidate_to_mech[lab]
+            node_colors.append(mech_to_color.get(mech, "#666666"))
+        else:
+            node_colors.append("#666666")
+    else:
+        node_labels.append("")
+        node_colors.append(transparent)
+
+
+# ------------------------
+# 3) Create Sankey figure
+# IMPORTANT: use "fixed" (not snap) since you already provide x/y columns by step
+# ------------------------
+fig = go.Figure(data=[go.Sankey(
+    arrangement="fixed",
+    node=dict(
+        label=node_labels,
+        x=node["x"],
+        y=node["y"],
+        pad=NODE_PAD,
+        thickness=NODE_THICKNESS,
+        color=node_colors,
+        line=dict(color="rgba(0,0,0,0.15)", width=0.5)
+    ),
+    link=dict(
+        source=link["source"],
+        target=link["target"],
+        value=link["value"],
+        color=link["color"],
+        label=link["label"],
+        hovertemplate="%{label}<extra></extra>",
+    )
+)])
